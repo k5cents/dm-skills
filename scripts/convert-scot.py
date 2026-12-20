@@ -76,7 +76,7 @@ def title_case(s):
 # ── Page extraction ───────────────────────────────────────────────────────────
 
 class Line:
-    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color", "words", "bullet")
+    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color", "words", "bullet", "wrap", "fullw")
 
     def __init__(self, x0, y0, x1, y1, runs, size, page):
         self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
@@ -88,6 +88,8 @@ class Line:
         self.color = 0
         self.words = []   # [text, x0, x1] after space recovery, for table cells
         self.bullet = False
+        self.wrap = None       # "L"/"R": beside art that intrudes into the column: indents are contour, not paragraphs
+        self.fullw = False     # part of a full-width table
 
     @property
     def text(self):
@@ -198,6 +200,8 @@ def build_line(raw_line, page_no):
     ln = Line(x0, y0, x1, y1, runs, size, page_no)
     ln.color = colors.most_common(1)[0][0] if colors else 0
     ln.words = [[clean_chars(w[0]), w[1], w[2]] for w in words]
+    if ln.words:
+        ln.x0 = ln.words[0][1]       # the bbox includes leading space glyphs; the text starts here
     return ln
 
 
@@ -206,7 +210,7 @@ def page_lines(page, page_no, log):
     infos = page.get_image_info()
     page_area = page.rect.width * page.rect.height
 
-    rules, art = [], []
+    rules, art, wrap_art = [], [], []
     for info in infos:
         r = pymupdf.Rect(info["bbox"]) & page.rect
         if r.is_empty:
@@ -215,6 +219,8 @@ def page_lines(page, page_no, log):
             rules.append(r)                       # ornament bar around a stat box
         elif 0.08 * page_area < r.width * r.height < 0.9 * page_area and r.width > 150:
             art.append(r)                         # illustration; text on it is a caption
+        if 0.015 * page_area < r.width * r.height < 0.9 * page_area and r.width > 40:
+            wrap_art.append(r)
 
     lines = []
     for block in d["blocks"]:
@@ -254,6 +260,54 @@ def page_lines(page, page_no, log):
                 continue
         merged.append(ln)
     lines = merged
+
+    # Inline bullets (unstyled pages set "• text" as one line): strip the glyph, mark the item
+    for ln in lines:
+        t = ln.text.lstrip()
+        if t[:1] in ("•", "◦") and len(t.strip()) > 1:
+            for r in ln.runs:
+                if r[0].strip():
+                    r[0] = re.sub(r"^\s*[•◦]\s*", "", r[0])
+                    break
+            ln.runs = [r for r in ln.runs if r[0]]
+            ln.words = [w for w in ln.words if not re.fullmatch(r"[•◦]+", w[0])]
+            for w in ln.words[:1]:
+                if w[0][:1] in "•◦":
+                    w[0] = w[0].lstrip("•◦")
+            ln.bullet = True
+            # the glyph was larger than the text: size/x0 now follow the text
+            body = [r for r in ln.runs if r[0].strip()]
+            if body:
+                ln.size = min(ln.size, max(r[3] for r in body))
+                for r in ln.runs:
+                    if r[3] > 12.5 and r[0].strip() == "":
+                        r[3] = ln.size
+            if ln.words:
+                ln.x0 = ln.words[0][1]
+
+    # Lines beside a cut-out that intrudes into their column from the left
+    for ln in lines:
+        for a in wrap_art:
+            if not a.y0 - 2 <= (ln.y0 + ln.y1) / 2 <= a.y1 + 2:
+                continue
+            if a.x0 < ln.x0 and a.x1 > ln.x0 - 60:
+                ln.wrap = "L"                     # cut-out on the left: indents are contour
+            elif ln.x0 + 50 < a.x0 < ln.x1 + 60 and a.x1 > ln.x1:
+                ln.wrap = ln.wrap or "R"          # cut-out on the right: lines end short
+
+    # Full-width tables: 9-10.5 pt rows whose cells sit on both sides of the gutter on one baseline
+    small = [ln for ln in lines if ln.max_size < 10.9]
+    shared = [ln for ln in small if any(o is not ln and abs(o.y1 - ln.y1) < 3 and (o.x0 < MID_X) != (ln.x0 < MID_X) for o in small)]
+    if len(shared) >= 4:
+        y0, y1 = min(l.y0 for l in shared), max(l.y1 for l in shared)
+        span = [ln for ln in small if y0 <= ln.y0 <= y1]
+        hdr = [l for l in shared if 10 <= l.max_size < 10.9]
+        if len(shared) < 0.6 * len(span) or len({l.x0 < MID_X for l in hdr}) < 2:
+            shared = []                           # two column tables that happen to share a few baselines
+    if len(shared) >= 4:
+        for ln in small:
+            if y0 - 14 <= ln.y0 <= y1 + 2:
+                ln.fullw = True
 
     # Bullets arrive as separate 14 pt "•" lines: mark the item line beside each and drop the glyph
     bullets = [ln for ln in lines if ln.text.strip() in ("•", "◦", "–")]
@@ -299,6 +353,8 @@ def page_lines(page, page_no, log):
         cy = (ln.y0 + ln.y1) / 2
         return sum(1 for c in cuts if cy > c)
     def full(ln):
+        if ln.fullw:
+            return True
         if ln.x0 < MID_X - 30 and ln.x1 > MID_X + 30:
             return True
         # centered display line (box titles), even if narrow
@@ -521,15 +577,30 @@ def build_table(lines, log, page):
         r = split(l)
         filled = [i for i, c in enumerate(r) if c]
         # wrapped cell text: a lowercase continuation in one column joins the row above
-        if rows and len(filled) == 1 and re.match(r"[a-z(]", r[filled[0]]):
+        # (or any lone cell outside the first column: the first column keys the rows)
+        if rows and len(filled) == 1 and (re.match(r"[a-z(]", r[filled[0]]) or filled[0] > 0):
             k = filled[0]
             prev = rows[-1][k]
-            rows[-1][k] = (prev[:-1] + r[k]) if prev.endswith("-") else (prev + " " + r[k]).strip()
+            if prev.endswith("-"):
+                rows[-1][k] = prev[:-1] + r[k]
+            elif re.match(r"\d+(st|nd|rd|th)-level ", prev) and re.match(r"\d+(st|nd|rd|th)-level ", r[k]):
+                rows[-1][k] = prev + "/" + r[k]       # 3.5e multiclass: 2nd-level warrior/1st-level fighter
+            else:
+                rows[-1][k] = (prev + " " + r[k]).strip()
             continue
         rows.append(r)
     if hdr is None and rows:
         hdr, rows = rows[0], rows[1:]
         log.append(f"p.{page} table without a header row; first row used as header")
+    # A narrow table set n-up across the page repeats its header: unstack it
+    for k in range(1, len(hdr) // 2 + 1):
+        if len(hdr) % k == 0 and len(hdr) > k and all(hdr[i:i + k] == hdr[:k] for i in range(0, len(hdr), k)):
+            stacked = []
+            for g in range(0, len(hdr), k):
+                stacked += [r[g:g + k] for r in rows if any(r[g:g + k])]
+            log.append(f"p.{page} table set {len(hdr) // k}-up; unstacked to {k} columns")
+            hdr, rows = hdr[:k], stacked
+            break
     return hdr, rows, foot
 
 
@@ -660,6 +731,7 @@ def assemble(pdf, first, last, log):
     DEHYPH_KNOWN.update(w for w, n in vocab.items() if n >= 2 and "-" not in w)
     out = []          # (kind, payload, box, page); payload = runs for "p", text otherwise
     para = None       # dict(runs, box, page)
+    colx1_of = {}     # id(line) -> its page's right column edge
 
     def flush():
         nonlocal para
@@ -746,9 +818,12 @@ def assemble(pdf, first, last, log):
                 continue
 
             x0c = col_x0.get(side) or ln.x0
+            colx1_of[id(ln)] = col_x1.get(side)
             indent = ln.x0 - x0c
             indented = indent >= INDENT
             same_flow = prev_ln is not None and side == prev_side and heading_level(prev_ln) is None
+            if indented and same_flow and ln.wrap == "L" and prev_ln.x1 > (col_x1.get(side) or ln.x1) - 15:
+                indented = False                     # contour of a cut-out, and the line above ran full width
             if indented and same_flow:
                 prev_indent = prev_ln.x0 - x0c
                 if indent > 25 and abs(prev_ln.x0 - ln.x0) < 2:
@@ -756,7 +831,7 @@ def assemble(pdf, first, last, log):
                 elif indent > 25 and ln.x0 >= prev_ln.x0 - 2 \
                         and prev_ln.x1 > (col_x1.get(side) or ln.x1) - 15:
                     indented = False                 # text wrapping around art: each line starts further in
-                elif para is not None and para.get("list") and abs(ln.x0 - para["item_x"]) < 3:
+                elif para is not None and para.get("list") and abs(indent - para["item_rel"]) < 3:
                     indented = False                 # hanging indent of a list item
             gap_break = False
             if prev_ln is not None and side == prev_side and heading_level(prev_ln) is None:
@@ -764,11 +839,27 @@ def assemble(pdf, first, last, log):
             box_change = para is not None and para["box"] != ln.box
             first_run = next((r for r in ln.runs if r[0].strip()), ln.runs[0])
             label_start = bool(first_run[1] and first_run[0].strip().endswith(":"))
-            starts_new = para is None or indented or gap_break or box_change or label_start or ln.bullet
-            if para is not None and para.get("list") and not ln.bullet and abs(ln.x0 - para["item_x"]) >= 3:
+            in_list = para is not None and para.get("list") and not ln.bullet
+            # did the line above run to its right edge? (that page's column edge; beside art, the next line's end)
+            prev_edge = colx1_of.get(id(prev_ln)) or (prev_ln.x1 if prev_ln is not None else 0)
+            if prev_ln is not None and prev_ln.wrap:
+                prev_edge = min(prev_edge, ln.x1)
+            prev_full = prev_ln is None or prev_ln.x1 > prev_edge - 15   # new page: unknown, so keep going
+            if in_list and not prev_full:
+                in_list = False                      # the item's last line was short: it ended
+                starts_new = True
+            if in_list and abs(indent - para["item_rel"]) < 3:
+                indented = False                     # list item continuing, also across a column or page break
+                gap_break = False if prev_side != side else gap_break
+            starts_new = para is None or indented or gap_break or box_change or label_start or ln.bullet \
+                or (para is not None and para.get("list") and not ln.bullet and not prev_full)
+            if in_list and abs(indent - para["item_rel"]) >= 3:
                 starts_new = True                    # back at the margin: the list has ended
 
             runs = [list(r) for r in ln.runs]
+            if os.environ.get("SCOT_DEBUG") and pno == int(os.environ["SCOT_DEBUG"]):
+                print("DBG", repr(ln.text[:25]), dict(sn=starts_new, ind=indented, gap=gap_break, il=in_list,
+                      pf=prev_full, rel=round(indent), item=para and round(para["item_rel"]), lst=para and para.get("list")), file=sys.stderr)
             if starts_new:
                 flush()
                 if not page_marked:
@@ -776,7 +867,7 @@ def assemble(pdf, first, last, log):
                 runs[0][0] = runs[0][0].lstrip()
                 if after_heading and indent > 25 and re.match(r"[a-z]", ln.text.strip()):
                     log.append(f"p.{pno} paragraph starts lowercase — drop cap missing? '{ln.text.strip()[:30]}'")
-                para = {"runs": runs, "box": ln.box, "page": pno, "list": ln.bullet, "item_x": ln.x0}
+                para = {"runs": runs, "box": ln.box, "page": pno, "list": ln.bullet, "item_x": ln.x0, "item_rel": indent}
             else:
                 last = para["runs"][-1]
                 last[0], sep = dehyphen_join(last[0], runs[0][0].lstrip(), vocab)
