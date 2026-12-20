@@ -128,6 +128,24 @@ node scripts/export-book.mjs XSAC
 
 Output goes to `sourcebooks/<slug>/`. Skips Credits chapters by default.
 
+### Sharn: City of Towers (optional, from your own PDF)
+
+*Sharn: City of Towers* (3.5e) isn't on 5etools. If you own the PDF, the
+`eberron-lore` skill will search a converted copy in `sourcebooks/scot/`. The
+conversion is semi-manual: draft, review against page renders, apply hand fixes,
+then round-trip through 5etools' parser as a format check.
+
+```sh
+export SCOT_PDF="$HOME/Documents/scot/Sharn City of Towers.pdf"   # default path
+uv run --with pymupdf python -I scripts/convert-scot.py render 9 34   # page PNGs for review
+uv run --with pymupdf python -I scripts/convert-scot.py draft 9 34    # → sourcebooks/scot/_work/draft/
+uv run --with pymupdf python -I scripts/convert-scot-we.py > we.md    # web enhancement, pp.193–199
+node scripts/normalize-md.mjs <chapter.md> --out <out.md>             # round-trip check
+```
+
+Hand fixes live in `sourcebooks/scot/_work/fixes.tsv` (`page⇥old⇥new⇥note`).
+That file holds book text, so it stays local along with the rest of `sourcebooks/`.
+
 ---
 
 ## 6. Verify setup

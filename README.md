@@ -17,7 +17,7 @@ you provide by cloning those repos locally. No copyrighted content is bundled he
 | `/dnd-spells` | Filter 940 spells by level, school, casting time, damage type, etc. Render full spell text with `render-entry.mjs` |
 | `/dnd-items` | Filter 2,790 magic items by rarity, type, attunement, source. Includes Eberron homebrew items |
 | `/dnd-monsters` | Filter 4,200+ monsters by CR, type, habitat, traits. Read individual statblock files for full mechanics |
-| `/eberron-lore` | Search pre-exported Eberron sourcebook chapters (ERLW, EE 2024, EFOTA, FoEQuickstone) |
+| `/eberron-lore` | Search pre-exported Eberron sourcebook chapters (ERLW, EE 2024, EFOTA, FoEQuickstone; SCoT if converted from your own PDF) |
 
 Compact reference tables loaded automatically into every skill session (no setup required):
 - Conditions — all 14 conditions with full mechanical effects
