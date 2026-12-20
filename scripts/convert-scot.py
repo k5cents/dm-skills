@@ -76,7 +76,7 @@ def title_case(s):
 # ── Page extraction ───────────────────────────────────────────────────────────
 
 class Line:
-    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color", "words", "bullet", "wrap", "fullw")
+    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color", "words", "bullet", "wrap", "fullw", "ttitle")
 
     def __init__(self, x0, y0, x1, y1, runs, size, page):
         self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
@@ -90,6 +90,7 @@ class Line:
         self.bullet = False
         self.wrap = None       # "L"/"R": beside art that intrudes into the column: indents are contour, not paragraphs
         self.fullw = False     # part of a full-width table
+        self.ttitle = False    # a table's title line (becomes its caption)
 
     @property
     def text(self):
@@ -157,8 +158,19 @@ def build_line(raw_line, page_no):
     word_gap = None   # predicate on a gap value, when the line needs line-relative spacing
     if re.search(r"[A-Za-z]{16,}", plain) and len(gaps) > 8:
         word_gap = _word_gap_cluster(list(gaps.values()))
+    # Letter-spaced lines (loosely justified beside art): most letter gaps exceed the space
+    # threshold, so a word gap has to stand well above the line's typical letter gap.
+    if word_gap is None and len(gaps) >= 6:
+        med = sorted(gaps.values())[len(gaps) // 2]
+        size0 = chars[0][0]["size"] if chars else 11
+        if med > SPACE_GAP * size0:
+            word_gap = lambda g, m=med, z=size0: g > max(1.8 * m, m + 0.12 * z)
 
     # Pass 2: rebuild runs, inserting spaces; also collect word boxes.
+    dom = collections.Counter()
+    for sp in raw_line["spans"]:
+        dom[round(sp["size"], 1)] += len(sp["chars"])
+    dom_size = dom.most_common(1)[0][0] if dom else 11
     idx = 0
     words = []
     cur = None
@@ -174,6 +186,8 @@ def build_line(raw_line, page_no):
                     buf.append(" ")
                     brk = True
             c = ch["c"]
+            if c.isdigit() and span["size"] < 0.72 * dom_size:
+                c = "⁰¹²³⁴⁵⁶⁷⁸⁹"[int(c)]                 # superscript footnote marker
             buf.append(c)
             if c == " " or brk:
                 if cur:
@@ -219,7 +233,7 @@ def page_lines(page, page_no, log):
             rules.append(r)                       # ornament bar around a stat box
         elif 0.08 * page_area < r.width * r.height < 0.9 * page_area and r.width > 150:
             art.append(r)                         # illustration; text on it is a caption
-        if 0.015 * page_area < r.width * r.height < 0.9 * page_area and r.width > 40:
+        if 0.008 * page_area < r.width * r.height < 0.9 * page_area and r.width > 40:   # 0.8%: drop-cap art too
             wrap_art.append(r)
 
     lines = []
@@ -290,7 +304,7 @@ def page_lines(page, page_no, log):
     # Lines beside a cut-out that intrudes into their column from the left
     for ln in lines:
         for a in wrap_art:
-            if not a.y0 - 2 <= (ln.y0 + ln.y1) / 2 <= a.y1 + 2:
+            if not a.y0 - 2 <= (ln.y0 + ln.y1) / 2 <= a.y1 + 26:   # art often ends a line or two above its contour
                 continue
             if a.x0 < ln.x0 and a.x1 > ln.x0 - 60:
                 ln.wrap = "L"                     # cut-out on the left: indents are contour
@@ -342,8 +356,18 @@ def page_lines(page, page_no, log):
             lines.append(ln)
 
     # Stat boxes: region between ornament-bar pairs. A bar right under a table title is the table's rule.
-    titles = [ln for ln in lines if TABLE_TITLE.match(ln.text.strip())]
-    rules = [r for r in rules if not any(-2 <= r.y0 - t.y1 < 20 for t in titles)]
+    # Table titles: "TABLE 7–1: …", or a short coloured all-caps 11 pt line just above an ornament bar
+    for ln in lines:
+        t = ln.text.strip()
+        if TABLE_TITLE.match(t) or (t and len(t) <= 60 and not re.search(r"[a-z]", t) and ln.color not in (0, None)
+                                    and 10.5 <= ln.max_size < 11.6
+                                    and any(-6 <= r.y0 - ln.y1 < 20 and r.x0 - 30 < ln.x0 < r.x1 for r in rules)):
+            ln.ttitle = True
+    titles = [ln for ln in lines if ln.ttitle]
+    for t in titles:                                  # the title of a full-width table reads with the table
+        if any(l.fullw and 0 < l.y0 - t.y1 < 40 for l in lines):
+            t.fullw = True
+    rules = [r for r in rules if not any(-6 <= r.y0 - t.y1 < 20 for t in titles)]
     rules.sort(key=lambda r: r.y0)
     boxes = []
     i = 0
@@ -412,6 +436,9 @@ def page_lines(page, page_no, log):
         if not box_lines:
             continue
         at = len(ordered)
+        if not any(ln.y0 > top for _, ln in flow):
+            ordered[at:at] = box_lines                # box at the foot of the page: after both columns
+            continue
         for i, (side, ln) in enumerate(flow):
             past = ln.y0 > top if side == "L" else True if side == "R" else ln.y0 > top
             if past and starts_para(i):
@@ -456,7 +483,9 @@ def heading_case(t):
     if letters and sum(c.isupper() for c in letters) > 0.6 * len(letters):
         t = title_case(t)
     words = [ACRONYMS.get(w, w) for w in t.split()]
-    return " ".join(w if i == 0 or w.lower() not in SMALL_WORDS else w.lower() for i, w in enumerate(words))
+    return " ".join(w[:1].upper() + w[1:] if i and words[i - 1].endswith(":") else
+                    w if i == 0 or w.lower() not in SMALL_WORDS else w.lower()
+                    for i, w in enumerate(words))
 
 
 PUNCT_EDGE = ",;:."
@@ -507,7 +536,9 @@ ACRONYMS = {"Npc": "NPC", "Npcs": "NPCs", "Pc": "PC", "Pcs": "PCs", "Dm": "DM", 
 # 3.5e monster entries: one "Field: value" per line, wrapped lines hang-indented
 STAT_FIELD = re.compile(r"^(Hit Dice|Initiative|Speed|AC|Armor Class|Base Attack/Grapple|Attack|Full Attack|Space/Reach"
                         r"|Special Attacks|Special Qualities|Saves|Abilities|Skills|Feats|Environment|Organization"
-                        r"|Challenge Rating|Treasure|Alignment|Advancement|Level Adjustment):\s")
+                        r"|Challenge Rating|Treasure|Alignment|Advancement|Level Adjustment"
+                        # 3.5e spells
+                        r"|Level|Components|Casting Time|Range|Targets?|Effect|Area|Duration|Saving Throw|Spell Resistance):\s")
 
 
 
@@ -562,6 +593,19 @@ def build_table(lines, log, page):
     foot = []
     while body and re.match(r"\s*[*†]", body[-1].text) or (body and foot and not re.match(r"\s*[*†]", body[-1].text) and body[-1].x0 <= foot[0].x0 + 1 and False):
         foot.insert(0, body.pop())
+    # Unmarked notes under a table: trailing single-cell lines, at least one of them spanning
+    # most of the table ("Fort DC: The DC of the Fortitude save…", "1 This drug is magical…")
+    if body and not foot:
+        width = max(l.x1 for l in lines) - min(l.x0 for l in lines)
+        k = len(body)
+        while k > 0 and len(cells_by_gap(body[k - 1].words)) == 1:
+            k -= 1
+        tail = body[k:]
+        if k > 0 and tail and any(l.x1 - l.x0 > 0.5 * width for l in tail) \
+                and (tail[0].x1 - tail[0].x0 > 0.5 * width) \
+                and re.match(r"\s*([*†]|\d+ |[A-Z][\w ]{0,20}:\s)", tail[0].text):
+            foot = tail
+            body = body[:k]
     # footnote continuation lines: everything after the first "*" line
     for i, l in enumerate(body):
         if re.match(r"\s*[*†]", l.text):
@@ -592,6 +636,64 @@ def build_table(lines, log, page):
             k = sum(1 for b in bounds if x >= b)
             row[k] = (row[k] + " " + w[0]).strip()
         return row
+
+    # Cell-order mode: when the header and most rows split by whitespace into the same kc cells,
+    # map cells by position. Right-aligned or centred columns leave no vertical gutter to cluster on.
+    banner = None
+    if header is not None:
+        kc = len(cells_by_gap(header.words))
+        multi = [c for c in (cells_by_gap(l.words) for l in body) if len(c) > 1]
+        if kc >= 2 and multi and sum(len(c) == kc for c in multi) >= 0.7 * len(multi):
+            full_rows = [c for c in multi if len(c) == kc]
+            lo = [sorted(c[i][1] for c in full_rows)[len(full_rows) // 2] for i in range(kc)]
+            hi = [sorted(c[i][2] for c in full_rows)[len(full_rows) // 2] for i in range(kc)]
+            split_bounds, ncol_bounds = split, ncol
+            ncol = kc
+
+            def nearest(c):
+                return min(range(kc), key=lambda i: min(abs(c[1] - lo[i]), abs(c[2] - hi[i]), abs((c[1] + c[2]) / 2 - (lo[i] + hi[i]) / 2)))
+
+            def split(l, centre=False):
+                nonlocal banner
+                row = [""] * kc
+                if centre and l is not header:
+                    # an upper header line: dash rules mark a banner spanning several columns ("—— Minimum Cost ——")
+                    cells, cur, dashed = [], None, False
+                    for w in l.words:
+                        if re.fullmatch(r"[—–-]{2,}", w[0]):
+                            if cur:
+                                cells.append(cur + [dashed])
+                            cur, dashed = None, True
+                            continue
+                        if cur and w[1] - cur[2] <= 5.0:
+                            cur[0] += " " + w[0]; cur[2] = w[2]
+                        else:
+                            if cur:
+                                cells.append(cur + [dashed])
+                                dashed = False
+                            cur = list(w)
+                    if cur:
+                        cells.append(cur + [dashed])
+                    for c in cells:
+                        if c[3]:
+                            banner = c[0]
+                        else:
+                            row[nearest(c)] = (row[nearest(c)] + " " + c[0]).strip()
+                    return row
+                cs = cells_by_gap(l.words)
+                if cs and cs[0][1] > lo[0] + 20 and cs[0][1] > hi[0]:
+                    cs = [[" ".join(c[0] for c in cs), cs[0][1], cs[-1][2]]]   # wrapped text of a later column
+                if len(cs) == kc:
+                    return [c[0] for c in cs]
+                # a row of touching cells runs from the first column to the right edge; a group label stops short
+                reaches_edge = bool(cs) and abs(cs[-1][2] - hi[-1]) < 4 and cs[0][1] <= lo[0] + 20
+                if (len(cs) > 1 or reaches_edge) and ncol_bounds == kc:
+                    return split_bounds(l)                # touching cells: fall back to column positions
+                for c in cs:
+                    i = nearest(c)
+                    row[i] = (row[i] + " " + c[0]).strip()
+                return row
+            log.append(f"p.{page} table columns by cell order ({kc})")
 
     hdr = None
     if headers:
@@ -628,7 +730,9 @@ def build_table(lines, log, page):
             log.append(f"p.{page} table set {len(hdr) // k}-up; unstacked to {k} columns")
             hdr, rows = hdr[:k], stacked
             break
-    return hdr, rows, foot
+    if banner:
+        log.append(f"p.{page} header banner '{banner}' used as the caption")
+    return hdr, rows, foot, banner
 
 
 def table_md(hdr, rows):
@@ -766,6 +870,9 @@ def assemble(pdf, first, last, log):
     out = []          # (kind, payload, box, page); payload = runs for "p", text otherwise
     para = None       # dict(runs, box, page)
     colx1_of = {}     # id(line) -> its page's right column edge
+    resumes = set()   # id(runs) of paragraphs that only broke because a box interrupted them
+    resumes_t = set() # ... or a table set across the page (checked against punctuation later)
+    after_table = False
     pending_caption = None
 
     def flush():
@@ -822,26 +929,37 @@ def assemble(pdf, first, last, log):
                 if not page_marked:
                     mark_page(pno, ln.box); page_marked = True
                 region = [l for _, l in items[idx_item:tables[idx_item] + 1]]
-                hdr, rows, foot = build_table(region, log, pno)
+                hdr, rows, foot, banner = build_table(region, log, pno)
+                pending_caption = pending_caption or banner
                 if pending_caption:
                     out.append((("caption",), pending_caption, ln.box, pno))
                     pending_caption = None
                 out.append(("table", table_md(hdr, rows), ln.box, pno))
+                after_table = True
                 if foot:
-                    runs = []
+                    # one paragraph per note: a note starts with a marker or a "Label:"
+                    notes = []
                     for fl in foot:
+                        if not notes or re.match(r"\s*([*†]|\d+ |[A-Z][\w ]{0,20}:\s)", fl.text):
+                            notes.append([])
+                        runs = notes[-1]
                         if runs:
-                            runs[-1][0] = runs[-1][0].rstrip() + " "
+                            runs[-1][0], sep = dehyphen_join(runs[-1][0].rstrip(), fl.text.lstrip(), vocab)
+                            runs[-1][0] += sep
                         runs += [list(r) for r in fl.runs]
-                    runs[0][0] = runs[0][0].lstrip()
-                    out.append(("p", runs, ln.box, pno))
+                    for runs in notes:
+                        runs[0][0] = runs[0][0].lstrip()
+                        out.append(("p", runs, ln.box, pno))
                 log.append(f"p.{pno} table: {len(hdr)} cols × {len(rows)} rows — check")
                 skip_to = tables[idx_item]
                 prev_ln, prev_side, after_heading = region[-1], side, False
                 continue
-            if TABLE_TITLE.match(ln.text.strip()):
+            t_ = ln.text.strip()
+            caps_title = (t_ and len(t_) <= 60 and not re.search(r"[a-z]", t_) and ln.color not in (0, None)
+                          and 10.5 <= ln.max_size < 11.6 and (idx_item + 1) in tables)
+            if ln.ttitle or caps_title:              # coloured caps line right above a table: its title
                 flush()
-                pending_caption = heading_case(ln.text.strip())
+                pending_caption = heading_case(re.sub(r"\s+", " ", ln.text.strip()).replace("’", "'"))
                 continue
             lvl = heading_level(ln)
             if lvl == "chapter":
@@ -884,7 +1002,8 @@ def assemble(pdf, first, last, log):
             box_change = para is not None and para["box"] != ln.box
             first_run = next((r for r in ln.runs if r[0].strip()), ln.runs[0])
             label_start = bool(first_run[1] and first_run[0].strip().endswith(":"))
-            in_list = para is not None and para.get("list") and not ln.bullet
+            in_list = para is not None and (para.get("list") or para.get("list_para")) and not ln.bullet \
+                and para["box"] == ln.box
             # did the line above run to its right edge? (that page's column edge; beside art, the next line's end)
             prev_edge = colx1_of.get(id(prev_ln)) or (prev_ln.x1 if prev_ln is not None else 0)
             if prev_ln is not None and prev_ln.wrap:
@@ -900,26 +1019,37 @@ def assemble(pdf, first, last, log):
                 or (para is not None and para.get("list") and not ln.bullet and not prev_full)
             if in_list and abs(indent - para["item_rel"]) >= 3:
                 starts_new = True                    # back at the margin: the list has ended
-            stat_line = not ln.box and bool(STAT_FIELD.match(ln.text.strip()))   # monster entries are never boxed
+            stat_line = not ln.box and (indent < INDENT or bool(para and para.get("stat"))) \
+                and bool(STAT_FIELD.match(ln.text.strip()))   # unboxed; the first field at the margin
             if stat_line:
                 starts_new = True                    # each monster stat field is its own line
             elif para is not None and para.get("stat"):
                 if indent >= INDENT:
                     starts_new = box_change or gap_break  # hanging indent continues the field
+                else:
+                    starts_new = True                     # back at the margin: the stat block has ended
 
             runs = [list(r) for r in ln.runs]
             if os.environ.get("SCOT_DEBUG") and pno == int(os.environ["SCOT_DEBUG"]):
                 print("DBG", repr(ln.text[:25]), dict(sn=starts_new, ind=indented, gap=gap_break, il=in_list,
                       pf=prev_full, rel=round(indent), item=para and round(para["item_rel"]), lst=para and para.get("list")), file=sys.stderr)
             if starts_new:
+                list_para = (para is not None and bool(para.get("list") or para.get("list_para")) and not ln.bullet
+                             and para["box"] == ln.box and 12 <= indent - para["item_rel"] <= 30)
+                prev_item_rel = para["item_rel"] if para is not None else None
                 flush()
                 if not page_marked:
                     mark_page(pno, ln.box); page_marked = True
                 runs[0][0] = runs[0][0].lstrip()
                 if after_heading and indent > 25 and re.match(r"[a-z]", ln.text.strip()):
                     log.append(f"p.{pno} paragraph starts lowercase — drop cap missing? '{ln.text.strip()[:30]}'")
-                para = {"runs": runs, "box": ln.box, "page": pno, "list": ln.bullet, "item_x": ln.x0, "item_rel": indent,
-                        "stat": stat_line}
+                if box_change and not ln.box and not (indented or gap_break or label_start or ln.bullet or stat_line):
+                    resumes.add(id(runs))            # back from a box mid-paragraph
+                if after_table and not ln.box and not (indented or label_start or ln.bullet or stat_line):
+                    resumes_t.add(id(runs))
+                para = {"runs": runs, "box": ln.box, "page": pno, "list": ln.bullet, "item_x": ln.x0,
+                        "item_rel": prev_item_rel if list_para else indent, "stat": stat_line,
+                        "list_para": list_para}   # a paragraph inside a list item: keeps the item's hanging indent
             else:
                 last = para["runs"][-1]
                 last[0], sep = dehyphen_join(last[0], runs[0][0].lstrip(), vocab)
@@ -929,9 +1059,34 @@ def assemble(pdf, first, last, log):
                     last[0] += sep
                 para["runs"].extend(runs)
             prev_ln, prev_side, after_heading = ln, side, False
+            after_table = False
         if not page_marked:
             log.append(f"p.{pno} nothing starts on this page (art, or a paragraph carried over); no anchor")
     flush()
+
+    # A box set at the foot of a page interrupts a paragraph that runs on to the next page: rejoin it
+    def text_of(runs):
+        return "".join(r[0] for r in runs).strip()
+    i = 0
+    while i < len(out):
+        if out[i][0] == "p" and not out[i][2]:
+            j = i + 1
+            while j < len(out) and (out[j][2] or out[j][0] in ("page", "table", ("caption",))):
+                j += 1
+            between = out[i + 1:j]
+            if j < len(out) and out[j][0] == "p" and (
+                    (id(out[j][1]) in resumes and any(o[2] for o in between))
+                    or (id(out[j][1]) in resumes_t and any(o[0] == "table" for o in between)
+                        and not re.search(r"[.!?:\"”)]$", text_of(out[i][1])))):
+                runs = out[i][1]
+                runs[-1][0], sep = dehyphen_join(runs[-1][0].rstrip(), out[j][1][0][0].lstrip(), vocab)
+                runs[-1][0] += sep
+                out[j][1][0][0] = out[j][1][0][0].lstrip()
+                runs.extend(out[j][1])
+                log.append(f"p.{out[j][3]} paragraph rejoined across a box")
+                del out[j]
+                continue
+        i += 1
     return out, vocab
 
 
