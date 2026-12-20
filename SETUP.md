@@ -146,6 +146,16 @@ node scripts/normalize-md.mjs <chapter.md> --out <out.md>             # round-tr
 Hand fixes live in `sourcebooks/scot/_work/fixes.tsv` (`page⇥old⇥new⇥note`).
 That file holds book text, so it stays local along with the rest of `sourcebooks/`.
 
+To read the converted book on 5e.tools alongside the others, package it as
+homebrew, then load it with **Manage Homebrew → Load from File**:
+
+```sh
+node scripts/build-scot-homebrew.mjs   # → sourcebooks/scot/scot-homebrew.json
+```
+
+The JSON is the full book text: load it from disk only, never upload it to a
+homebrew repository.
+
 ---
 
 ## 6. Verify setup
