@@ -89,6 +89,17 @@ RendererMarkdown.prototype._renderTable = function (entry, textStack, meta, opti
   textStack[0] += body.split("\n").map(l => `${pre}${l}`).join("\n") + (options.suffix ?? `\n${pre}\n`);
 };
 
+// Likewise a list inside a box ends with a bare blank line, which splits the box
+// in two when parsed again. Give that closing line the box prefix.
+const origRenderList = RendererMarkdown.prototype._renderList;
+RendererMarkdown.prototype._renderList = function (entry, textStack, meta, options) {
+  origRenderList.call(this, entry, textStack, meta, options);
+  const pre = options?.prefix;
+  if ((pre === ">" || pre === ">>") && textStack[0].endsWith("\n\n")) {
+    textStack[0] = textStack[0].slice(0, -1) + `${pre}\n`;
+  }
+};
+
 const md = RendererMarkdown.get().render({ type: "section", name, entries });
 if (values.out) writeFileSync(values.out, md, "utf8");
 else process.stdout.write(md);

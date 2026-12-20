@@ -76,7 +76,7 @@ def title_case(s):
 # ── Page extraction ───────────────────────────────────────────────────────────
 
 class Line:
-    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color", "words")
+    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color", "words", "bullet")
 
     def __init__(self, x0, y0, x1, y1, runs, size, page):
         self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
@@ -87,6 +87,7 @@ class Line:
         self.band = 0
         self.color = 0
         self.words = []   # [text, x0, x1] after space recovery, for table cells
+        self.bullet = False
 
     @property
     def text(self):
@@ -254,6 +255,31 @@ def page_lines(page, page_no, log):
         merged.append(ln)
     lines = merged
 
+    # Bullets arrive as separate 14 pt "•" lines: mark the item line beside each and drop the glyph
+    bullets = [ln for ln in lines if ln.text.strip() in ("•", "◦", "–")]
+    for b in bullets:
+        item = min((ln for ln in lines if ln is not b and ln not in bullets and abs(ln.y0 - b.y0) < 6 and 0 < ln.x0 - b.x1 < 25),
+                   key=lambda ln: ln.x0 - b.x1, default=None)
+        if item is not None:
+            item.bullet = True
+    lines = [ln for ln in lines if ln not in bullets or not any(o.bullet and abs(o.y0 - ln.y0) < 6 for o in lines)]
+
+    # Captions off the art: coloured, small, and not aligned to a column edge (centered)
+    col_edges = (54, 72, 297, 315)
+    kept = []
+    for ln in lines:
+        if ln.color not in (0,) and ln.max_size < 13.5 and min(abs(ln.x0 - e) for e in col_edges) > 25 \
+                and not ln.bullet and not any(r.x0 <= ln.x0 <= r.x1 for r in []):
+            kept.append((ln, True))
+        else:
+            kept.append((ln, False))
+    lines = []
+    for ln, cap in kept:
+        if cap:
+            log.append(f"p.{page_no} dropped (centered coloured caption): {ln.text.strip()[:80]}")
+        else:
+            lines.append(ln)
+
     # Stat boxes: region between ornament-bar pairs
     rules.sort(key=lambda r: r.y0)
     boxes = []
@@ -408,7 +434,7 @@ def run_markup(runs):
     return s
 
 
-_W = r"(?:[A-Z0-9][\w'()\-/]*|of|the|and|in|to|on|for|with|a|an|de|d')"
+_W = r"(?:[A-Z0-9][\w'()\-/]*|(?:d'|ir')[A-Z][\w'\-]*|of|the|and|in|to|on|for|with|a|an|de)"
 RUNIN = re.compile(rf"^({_W}(?: {_W}){{0,6}}(?: \([A-Z][\w ]{{1,14}}\))?):\s")
 
 
@@ -638,7 +664,7 @@ def assemble(pdf, first, last, log):
     def flush():
         nonlocal para
         if para and "".join(r[0] for r in para["runs"]).strip():
-            out.append(("p", para["runs"], para["box"], para["page"]))
+            out.append(("li" if para.get("list") else "p", para["runs"], para["box"], para["page"]))
         para = None
 
     def mark_page(pno, box):
@@ -649,10 +675,12 @@ def assemble(pdf, first, last, log):
         if not items:
             log.append(f"p.{pno} no text kept")
         page_marked = False
-        col_x0 = {}
+        col_x0, col_x1 = {}, {}
         for side in ("L", "R", "full"):
             xs = [ln.x0 for s, ln in items if s == side and heading_level(ln) is None]
             col_x0[side] = min(xs) if xs else None
+            x1s = sorted(ln.x1 for s, ln in items if s == side and heading_level(ln) is None)
+            col_x1[side] = x1s[int(len(x1s) * 0.9)] if x1s else None
 
         # Group table regions (optional 10.5 pt header + 9 pt rows, same column)
         tables = {}
@@ -720,17 +748,25 @@ def assemble(pdf, first, last, log):
             x0c = col_x0.get(side) or ln.x0
             indent = ln.x0 - x0c
             indented = indent >= INDENT
-            # Drop-cap wrap: consecutive lines sharing the same deep indent are one paragraph
-            if indented and prev_ln is not None and side == prev_side and heading_level(prev_ln) is None \
-                    and abs(prev_ln.x0 - ln.x0) < 2 and indent > 25:
-                indented = False
+            same_flow = prev_ln is not None and side == prev_side and heading_level(prev_ln) is None
+            if indented and same_flow:
+                prev_indent = prev_ln.x0 - x0c
+                if indent > 25 and abs(prev_ln.x0 - ln.x0) < 2:
+                    indented = False                 # drop-cap wrap: same deep indent
+                elif indent > 25 and ln.x0 >= prev_ln.x0 - 2 \
+                        and prev_ln.x1 > (col_x1.get(side) or ln.x1) - 15:
+                    indented = False                 # text wrapping around art: each line starts further in
+                elif para is not None and para.get("list") and abs(ln.x0 - para["item_x"]) < 3:
+                    indented = False                 # hanging indent of a list item
             gap_break = False
             if prev_ln is not None and side == prev_side and heading_level(prev_ln) is None:
                 gap_break = (ln.y0 - prev_ln.y0) > PARA_GAP * max(ln.size, 10) * 1.05
             box_change = para is not None and para["box"] != ln.box
             first_run = next((r for r in ln.runs if r[0].strip()), ln.runs[0])
             label_start = bool(first_run[1] and first_run[0].strip().endswith(":"))
-            starts_new = para is None or indented or gap_break or box_change or label_start
+            starts_new = para is None or indented or gap_break or box_change or label_start or ln.bullet
+            if para is not None and para.get("list") and not ln.bullet and abs(ln.x0 - para["item_x"]) >= 3:
+                starts_new = True                    # back at the margin: the list has ended
 
             runs = [list(r) for r in ln.runs]
             if starts_new:
@@ -740,7 +776,7 @@ def assemble(pdf, first, last, log):
                 runs[0][0] = runs[0][0].lstrip()
                 if after_heading and indent > 25 and re.match(r"[a-z]", ln.text.strip()):
                     log.append(f"p.{pno} paragraph starts lowercase — drop cap missing? '{ln.text.strip()[:30]}'")
-                para = {"runs": runs, "box": ln.box, "page": pno}
+                para = {"runs": runs, "box": ln.box, "page": pno, "list": ln.bullet, "item_x": ln.x0}
             else:
                 last = para["runs"][-1]
                 last[0], sep = dehyphen_join(last[0], runs[0][0].lstrip(), vocab)
@@ -800,7 +836,18 @@ def render_md(blocks, unstyled, vocab, log):
             hashes = "#" * lvl
             lines += [f"{pre}{hashes} {text}", pre]
             continue
+        if kind == "li":
+            t = re.sub(r"[ \t]{2,}", " ", run_markup(payload)).strip()
+            t = fix_runtogethers(t, known, split, log, page)
+            if box and not in_box:
+                lines += ["> ##### (untitled box) (3.5e)", ">"]
+                in_box = True
+            if lines and lines[-1] == pre and len(lines) > 1 and lines[-2].startswith(f"{pre}- "):
+                lines.pop()                          # keep list items contiguous
+            lines += [f"{pre}- {t}", pre]
+            continue
         t = re.sub(r"[ \t]{2,}", " ", run_markup(payload)).strip()
+        t = re.sub(r"(?<=\w)— (?=\w)|(?<=\w) —(?=\w)", "—", t)   # the book closes its em dashes
         t = fix_runtogethers(t, known, split, log, page)
         if page in unstyled:
             m = RUNIN.match(t)
