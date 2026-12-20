@@ -76,7 +76,7 @@ def title_case(s):
 # ── Page extraction ───────────────────────────────────────────────────────────
 
 class Line:
-    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color")
+    __slots__ = ("x0", "y0", "x1", "y1", "runs", "size", "page", "box", "band", "color", "words")
 
     def __init__(self, x0, y0, x1, y1, runs, size, page):
         self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
@@ -86,6 +86,7 @@ class Line:
         self.box = False
         self.band = 0
         self.color = 0
+        self.words = []   # [text, x0, x1] after space recovery, for table cells
 
     @property
     def text(self):
@@ -101,6 +102,36 @@ def span_style(span):
     bold = "Bold" in font or bool(span["flags"] & 16)
     italic = "Italic" in font or bool(span["flags"] & 2)
     return font, bold, italic
+
+
+def _word_gap_cluster(values):
+    """Find the word-boundary gaps on a line that has lost its space glyphs.
+
+    InDesign set each word separately, so on such a line every word boundary has
+    the *same* gap, and that value sits apart from the letter gaps at one end of
+    the distribution: the top (e.g. +0.13 vs letters <= 0.06) or, with italic
+    overhang, the bottom (e.g. -1.14 vs letters >= -0.93). Returns a predicate,
+    or None if no clean cluster exists.
+    """
+    vals = sorted(round(v, 2) for v in values)
+    def cluster(end):
+        if end == "top":
+            v = vals[-1]; members = [x for x in vals if x >= v - 0.02]; rest = [x for x in vals if x < v - 0.02]
+            margin = v - 0.02 - max(rest) if rest else 0
+        else:
+            v = vals[0]; members = [x for x in vals if x <= v + 0.02]; rest = [x for x in vals if x > v + 0.02]
+            margin = min(rest) - (v + 0.02) if rest else 0
+        return v, len(members), margin
+    best = None
+    for end in ("top", "bottom"):
+        v, n, margin = cluster(end)
+        if n >= 2 and margin >= 0.05 and n <= len(vals) / 3:
+            if best is None or n > best[2]:
+                best = (end, v, n)
+    if best is None:
+        return None
+    end, v, _ = best
+    return (lambda g: g >= v - 0.02) if end == "top" else (lambda g: g <= v + 0.02)
 
 
 def build_line(raw_line, page_no):
@@ -120,25 +151,37 @@ def build_line(raw_line, page_no):
     # line has a long space-free run, switch to a line-relative threshold: word
     # gaps are then the clear outliers above the ~0 letter gaps.
     plain = "".join(ch["c"] for _, ch in chars)
-    adaptive = None
-    if re.search(r"[^\s]{16,}", plain):
-        pos = sorted(g for g in gaps.values() if g > 0.3)
-        if pos:
-            adaptive = max(0.45, min(pos) - 0.05) if len(set(round(g, 1) for g in pos)) <= 3 else 0.45
+    word_gap = None   # predicate on a gap value, when the line needs line-relative spacing
+    if re.search(r"[A-Za-z]{16,}", plain) and len(gaps) > 8:
+        word_gap = _word_gap_cluster(list(gaps.values()))
 
-    # Pass 2: rebuild runs, inserting spaces.
+    # Pass 2: rebuild runs, inserting spaces; also collect word boxes.
     idx = 0
+    words = []
+    cur = None
     for span in raw_line["spans"]:
         font, bold, italic = span_style(span)
         size = round(span["size"], 1)
         buf = []
         for ch in span["chars"]:
             g = gaps.get(idx)
+            brk = False
             if g is not None:
-                thr = adaptive if adaptive is not None else SPACE_GAP * size
-                if g > thr:
+                if (word_gap(g) if word_gap else g > SPACE_GAP * size):
                     buf.append(" ")
-            buf.append(ch["c"])
+                    brk = True
+            c = ch["c"]
+            buf.append(c)
+            if c == " " or brk:
+                if cur:
+                    words.append(cur)
+                cur = None
+            if c != " ":
+                if cur is None:
+                    cur = [c, ch["bbox"][0], ch["bbox"][2]]
+                else:
+                    cur[0] += c
+                    cur[2] = ch["bbox"][2]
             idx += 1
         text = clean_chars("".join(buf))
         if text:
@@ -149,8 +192,11 @@ def build_line(raw_line, page_no):
         return None
     x0, y0, x1, y1 = raw_line["bbox"]
     size = sizes.most_common(1)[0][0] if sizes else runs[0][3]
+    if cur:
+        words.append(cur)
     ln = Line(x0, y0, x1, y1, runs, size, page_no)
     ln.color = colors.most_common(1)[0][0] if colors else 0
+    ln.words = [[clean_chars(w[0]), w[1], w[2]] for w in words]
     return ln
 
 
@@ -164,7 +210,7 @@ def page_lines(page, page_no, log):
         r = pymupdf.Rect(info["bbox"]) & page.rect
         if r.is_empty:
             continue
-        if r.width > 400 and r.height < 30:
+        if r.width > 400 and r.height < 30 and r.x0 > 30 and r.x1 < page.rect.width - 30:
             rules.append(r)                       # ornament bar around a stat box
         elif 0.08 * page_area < r.width * r.height < 0.9 * page_area and r.width > 150:
             art.append(r)                         # illustration; text on it is a caption
@@ -186,7 +232,8 @@ def page_lines(page, page_no, log):
                 continue                          # margin furniture
             cx, cy = (ln.x0 + ln.x1) / 2, (ln.y0 + ln.y1) / 2
             on_art = any(a.contains(pymupdf.Point(cx, cy)) for a in art)
-            if ln.color == 0xFFFFFF or (on_art and ln.color != 0 and ln.max_size < 14):
+            caption_style = all(r[1] and r[2] for r in ln.runs if r[0].strip())   # bold italic
+            if ln.color == 0xFFFFFF or (on_art and ln.max_size < 14 and (ln.color != 0 or caption_style)):
                 log.append(f"p.{page_no} dropped (caption/art text): {t[:80]}")
                 continue
             lines.append(ln)
@@ -200,6 +247,7 @@ def page_lines(page, page_no, log):
             same_col = (m.x1 < MID_X + 20) == (ln.x0 < MID_X - 5) or abs(ln.x0 - m.x1) < 12
             if abs(ln.y0 - m.y0) < 3 and 0 <= ln.x0 - m.x1 < 12 and same_col:
                 m.runs.extend(ln.runs)
+                m.words.extend(ln.words)
                 m.x1 = ln.x1
                 m.y1 = max(m.y1, ln.y1)
                 continue
@@ -228,26 +276,57 @@ def page_lines(page, page_no, log):
         if ln.x0 < MID_X - 30 and ln.x1 > MID_X + 30:
             return True
         # centered display line (box titles), even if narrow
-        return ln.max_size >= 14 and abs((ln.x0 + ln.x1) / 2 - MID_X) < 25 and ln.x0 > MID_X - 120
+        # centered display line (box titles): straddles the gutter, unlike a column heading
+        return ln.max_size >= 14 and ln.x0 < MID_X - 5 and ln.x1 > MID_X + 5 and abs((ln.x0 + ln.x1) / 2 - MID_X) < 25
     for ln in lines:
         ln.band = band_of(ln)
 
-    ordered = []
-    for band in sorted({ln.band for ln in lines}):
-        bl = [ln for ln in lines if ln.band == band]
-        # full-width lines split the band further
-        fw_ys = sorted(ln.y0 for ln in bl if full(ln))
-        sub = collections.defaultdict(list)
-        for ln in bl:
-            k = sum(1 for y in fw_ys if ln.y0 >= y - 0.5)
-            sub[(k, full(ln))].append(ln)
-        for k in sorted({k for k, _ in sub}):
-            for ln in sorted(sub.get((k, True), []), key=lambda l: l.y0):
-                ordered.append(("full", ln))
-            rest = sub.get((k, False), [])
-            left = sorted([l for l in rest if (l.x0 + l.x1) / 2 < MID_X], key=lambda l: l.y0)
-            right = sorted([l for l in rest if (l.x0 + l.x1) / 2 >= MID_X], key=lambda l: l.y0)
-            ordered += [("L", l) for l in left] + [("R", l) for l in right]
+    def read_order(group):
+        """Full-width lines split the group into segments; each segment reads L then R."""
+        fw_ys = sorted(ln.y0 for ln in group if full(ln))
+        seg = collections.defaultdict(list)
+        for ln in group:
+            seg[(sum(1 for y in fw_ys if ln.y0 >= y - 0.5), full(ln))].append(ln)
+        out = []
+        for k in sorted({k for k, _ in seg}):
+            out += [("full", l) for l in sorted(seg.get((k, True), []), key=lambda l: l.y0)]
+            rest = seg.get((k, False), [])
+            out += [("L", l) for l in sorted((l for l in rest if (l.x0 + l.x1) / 2 < MID_X), key=lambda l: l.y0)]
+            out += [("R", l) for l in sorted((l for l in rest if (l.x0 + l.x1) / 2 >= MID_X), key=lambda l: l.y0)]
+        return out
+
+    # Body text flows *around* boxes: read each column top to bottom ignoring them,
+    # then drop each box in at the first paragraph start after its top edge.
+    flow = read_order([ln for ln in lines if not ln.box])
+    col_x0 = {}
+    for side, ln in flow:
+        col_x0[side] = min(col_x0.get(side, ln.x0), ln.x0)
+
+    def starts_para(i):
+        side, ln = flow[i]
+        if ln.max_size >= 13.5:
+            return True
+        if ln.x0 - col_x0.get(side, ln.x0) >= INDENT:
+            return True
+        first = next((r for r in ln.runs if r[0].strip()), ln.runs[0])
+        if first[1] and first[0].strip().endswith(":"):
+            return True
+        if i and flow[i - 1][0] == side and ln.y0 - flow[i - 1][1].y0 > PARA_GAP * max(ln.size, 10) * 1.05:
+            return True
+        return False
+
+    ordered = list(flow)
+    for top, bot in sorted(boxes, reverse=True):      # insert bottom-up so indices stay valid
+        box_lines = read_order([ln for ln in lines if ln.box and top <= (ln.y0 + ln.y1) / 2 <= bot])
+        if not box_lines:
+            continue
+        at = len(ordered)
+        for i, (side, ln) in enumerate(flow):
+            past = ln.y0 > top if side == "L" else True if side == "R" else ln.y0 > top
+            if past and starts_para(i):
+                at = ordered.index(flow[i])
+                break
+        ordered[at:at] = box_lines
     return ordered
 
 
@@ -276,7 +355,7 @@ def heading_text(ln):
     t = re.sub(r"\s+", " ", ln.text).strip()
     # Small caps: 24/18 pt initials come through as separate words ("T he G overnment")
     t = re.sub(r"\b([A-Z]) (?=[a-z])", r"\1", t)
-    t = re.sub(r"\b([A-Z]) (?=[A-Z]{2,})", r"\1", t)
+    t = re.sub(r"(?<!['’])\b([A-Z]) (?=[A-Z]{2,})", r"\1", t)
     return t
 
 
@@ -333,6 +412,118 @@ _W = r"(?:[A-Z0-9][\w'()\-/]*|of|the|and|in|to|on|for|with|a|an|de|d')"
 RUNIN = re.compile(rf"^({_W}(?: {_W}){{0,6}}(?: \([A-Z][\w ]{{1,14}}\))?):\s")
 
 
+
+# ── Tables ────────────────────────────────────────────────────────────────────
+
+TABLE_MAX = 10.0      # table cells are set at 9 pt
+HEADER_MAX = 10.9     # table headers at 10.5 pt; body text is 10.9-11
+
+
+def is_table_line(ln):
+    return ln.max_size < TABLE_MAX
+
+
+def is_table_header(ln):
+    return TABLE_MAX <= ln.max_size < HEADER_MAX
+
+
+def cells_by_gap(words, gap=5.0):
+    cells = []
+    for w in words:
+        if cells and w[1] - cells[-1][2] <= gap:
+            cells[-1][0] += " " + w[0]
+            cells[-1][2] = w[2]
+        else:
+            cells.append(list(w))
+    return cells
+
+
+def build_table(lines, log, page):
+    """Lines (header first if present) → (header_cells, rows, footnotes)."""
+    # Cells of one row arrive as separate lines; merge lines that share a baseline.
+    merged = []
+    for l in sorted(lines, key=lambda l: (round(l.y1), l.x0)):
+        if merged and abs(merged[-1].y1 - l.y1) < 3:
+            m = merged[-1]
+            m.words = sorted(m.words + l.words, key=lambda w: w[1])
+            m.runs = m.runs + [[" ", False, False, l.size, ""]] + l.runs
+            m.x1 = max(m.x1, l.x1)
+            m.size = min(m.size, l.size) if is_table_header(m) == is_table_header(l) else m.size
+        else:
+            c = Line(l.x0, l.y0, l.x1, l.y1, [list(r) for r in l.runs], l.size, l.page)
+            c.words = sorted(l.words, key=lambda w: w[1])
+            merged.append(c)
+    lines = merged
+    header = lines[0] if is_table_header(lines[0]) else None
+    body = [l for l in lines if l is not header]
+    foot = []
+    while body and re.match(r"\s*[*†]", body[-1].text) or (body and foot and not re.match(r"\s*[*†]", body[-1].text) and body[-1].x0 <= foot[0].x0 + 1 and False):
+        foot.insert(0, body.pop())
+    # footnote continuation lines: everything after the first "*" line
+    for i, l in enumerate(body):
+        if re.match(r"\s*[*†]", l.text):
+            foot = body[i:] + foot
+            body = body[:i]
+            break
+
+    # Column starts: from header cells and every row that splits cleanly by gap
+    starts = []
+    src_rows = ([header] if header else []) + body
+    for l in src_rows:
+        cs = cells_by_gap(l.words)
+        for c in cs[1:]:
+            starts.append(c[1])
+    bounds = []
+    for x in sorted(starts):
+        if bounds and x - bounds[-1][-1] < 20:
+            bounds[-1].append(x)
+        else:
+            bounds.append([x])
+    bounds = [min(b) - 1 for b in bounds if len(b) >= 2 or header is None]
+    ncol = len(bounds) + 1
+
+    def split(l):
+        row = [""] * ncol
+        for w in l.words:
+            k = sum(1 for b in bounds if w[1] >= b)
+            row[k] = (row[k] + " " + w[0]).strip()
+        return row
+
+    hdr = split(header) if header else None
+    rows = []
+    for l in body:
+        r = split(l)
+        filled = [i for i, c in enumerate(r) if c]
+        # wrapped cell text: a lowercase continuation in one column joins the row above
+        if rows and len(filled) == 1 and re.match(r"[a-z(]", r[filled[0]]):
+            k = filled[0]
+            prev = rows[-1][k]
+            rows[-1][k] = (prev[:-1] + r[k]) if prev.endswith("-") else (prev + " " + r[k]).strip()
+            continue
+        rows.append(r)
+    if hdr is None and rows:
+        hdr, rows = rows[0], rows[1:]
+        log.append(f"p.{page} table without a header row; first row used as header")
+    return hdr, rows, foot
+
+
+def table_md(hdr, rows):
+    cols = len(hdr)
+    def align(k):
+        vals = [r[k] for r in rows if r[k]]
+        dice = sum(bool(re.fullmatch(r"[\d–\-+×x/ d,.%gpsc]+(?: (?:minutes?|hours?|days?|rounds?))?", v)) for v in vals)
+        return ":---:" if vals and dice >= 0.6 * len(vals) and k == 0 else "---"
+    esc = lambda c: c.replace("|", "\\|").replace("*", "\\*")
+    out = ["| " + " | ".join(esc(c) for c in hdr) + " |",
+           "|" + "|".join(align(k) for k in range(cols)) + "|"]
+    for r in rows:
+        cells = [esc(c) for c in r]
+        if cols > 1 and cells[0] and not any(cells[1:]):
+            cells[0] = f"**{cells[0]}**"            # group row ("Foot Travel")
+        out.append("| " + " | ".join(cells) + " |")
+    return out
+
+
 # ── Assembly ──────────────────────────────────────────────────────────────────
 
 def build_vocab(doc_pdf):
@@ -352,8 +543,9 @@ def load_dict():
 
 def segmenter(vocab, dictionary):
     """Split zero-gap run-togethers ("fireresistancefullplate") into known words."""
-    known = {w for w, n in vocab.items() if n >= 3 and "-" not in w} | dictionary
-    common = {w for w, n in vocab.items() if n >= 3}
+    known = {w for w, n in vocab.items() if n >= 3 and "-" not in w and w not in SUFFIXES} | dictionary
+    # Line-end hyphenation leaves fragments ("ing", "tion") in the raw vocabulary; they aren't words.
+    common = {w for w, n in vocab.items() if n >= 3 and w not in SUFFIXES and (len(w) > 3 or w in dictionary)}
 
     def split(tok):
         l = tok.lower()
@@ -365,8 +557,8 @@ def segmenter(vocab, dictionary):
                 if best[j] is None:
                     continue
                 piece = l[j:i]
-                if piece in known and (len(piece) > 1 or piece == "a"):
-                    cost = best[j][0] + (1 if piece in common else 1.6)
+                if (len(piece) > 1 or piece == "a") and (piece in known or (len(piece) > 4 and is_word(piece, known))):
+                    cost = best[j][0] + (1 if piece in common else 2.2)
                     if best[i] is None or cost < best[i][0]:
                         best[i] = (cost, best[j][1] + [(j, i)])
         if best[n] is None or len(best[n][1]) < 2:
@@ -403,12 +595,16 @@ def fix_runtogethers(text, known, split, log, page):
         if is_word(tok, known):
             return tok
         out = split(tok)
-        if out and all(len(w) >= 3 or w.lower() in short_ok for w in out.split()):
+        if out and all(len(w) >= 3 or w.lower() in short_ok for w in out.split()) \
+                and (len(out.split()) >= 3 or len(tok) >= 18):
             log.append(f"p.{page} split (dictionary): {tok} → {out}")
             return out
         log.append(f"p.{page} unknown long token (left as is): {tok}")
         return tok
     return re.sub(r"(?<![\w*])[a-z]{15,}(?![\w])", rep, text)
+
+
+DEHYPH_KNOWN = set()
 
 
 def dehyphen_join(prev_text, nxt_text, vocab):
@@ -420,8 +616,10 @@ def dehyphen_join(prev_text, nxt_text, vocab):
         tm = re.match(r"([A-Za-z]+)", nxt_text)
         if tm:
             head, tail = m.group(1), tm.group(1)
-            joined, hyph = (head + tail).lower(), f"{head}-{tail}".lower()
-            if joined in vocab or hyph not in vocab:
+            joined = (head + tail).lower()
+            # Join only into a real word; otherwise it's a compound ("half-celestial",
+            # "behind-the-scenes") and keeps its hyphen.
+            if vocab.get(joined, 0) >= 1 and is_word(joined, DEHYPH_KNOWN) or is_word(joined, DEHYPH_KNOWN):
                 return prev_text[:-1], ""
             return prev_text, ""
     if prev_text.endswith(("—", "/")):
@@ -431,6 +629,9 @@ def dehyphen_join(prev_text, nxt_text, vocab):
 
 def assemble(pdf, first, last, log):
     vocab = build_vocab(pdf)
+    # Words the book itself prints unbroken at least twice, plus the system dictionary
+    DEHYPH_KNOWN.update(load_dict())
+    DEHYPH_KNOWN.update(w for w, n in vocab.items() if n >= 2 and "-" not in w)
     out = []          # (kind, payload, box, page); payload = runs for "p", text otherwise
     para = None       # dict(runs, box, page)
 
@@ -453,9 +654,50 @@ def assemble(pdf, first, last, log):
             xs = [ln.x0 for s, ln in items if s == side and heading_level(ln) is None]
             col_x0[side] = min(xs) if xs else None
 
+        # Group table regions (optional 10.5 pt header + 9 pt rows, same column)
+        tables = {}
+        i = 0
+        while i < len(items):
+            side, ln = items[i]
+            j = i
+            while is_table_header(items[j][1]) and j + 1 < len(items) and items[j + 1][0] == side \
+                    and (is_table_header(items[j + 1][1]) or is_table_line(items[j + 1][1])) and j - i < 4:
+                j += 1
+            if is_table_line(items[j][1]) and (j > i or is_table_line(ln)):
+                k = j
+                while k + 1 < len(items) and items[k + 1][0] == side and is_table_line(items[k + 1][1]):
+                    k += 1
+                if k - i >= 2:                      # 3+ lines: a table, not stray small print
+                    tables[i] = k
+                    i = k + 1
+                    continue
+            i += 1
+
         prev_ln = prev_side = None
         after_heading = True
-        for side, ln in items:
+        skip_to = -1
+        for idx_item, (side, ln) in enumerate(items):
+            if idx_item <= skip_to:
+                continue
+            if idx_item in tables:
+                flush()
+                if not page_marked:
+                    mark_page(pno, ln.box); page_marked = True
+                region = [l for _, l in items[idx_item:tables[idx_item] + 1]]
+                hdr, rows, foot = build_table(region, log, pno)
+                out.append(("table", table_md(hdr, rows), ln.box, pno))
+                if foot:
+                    runs = []
+                    for fl in foot:
+                        if runs:
+                            runs[-1][0] = runs[-1][0].rstrip() + " "
+                        runs += [list(r) for r in fl.runs]
+                    runs[0][0] = runs[0][0].lstrip()
+                    out.append(("p", runs, ln.box, pno))
+                log.append(f"p.{pno} table: {len(hdr)} cols × {len(rows)} rows — check")
+                skip_to = tables[idx_item]
+                prev_ln, prev_side, after_heading = region[-1], side, False
+                continue
             lvl = heading_level(ln)
             if lvl == "chapter":
                 flush()
@@ -540,6 +782,12 @@ def render_md(blocks, unstyled, vocab, log):
             lines.append(">" if in_box else "")
             continue
         pre = ">" if box else ""
+        if kind == "table":
+            if box and not in_box:
+                lines += ["> ##### (untitled box) (3.5e)", ">"]
+                in_box = True
+            lines += [f"{pre}{row}" for row in payload] + [pre]
+            continue
         if isinstance(kind, tuple):
             lvl = kind[1]
             text = heading_case(payload)
@@ -565,6 +813,13 @@ def render_md(blocks, unstyled, vocab, log):
             log.append(f"p.{page} box continues without a title")
         lines += [f"{pre}{t}", pre]
     md = "\n".join(lines)
+    # "(3.5e)" only on boxes that hold a stat block; plain sidebars keep their title
+    def tag_box(m):
+        title, body = m.group(1), m.group(2)
+        if re.search(r"\bCR \d|; HD \d|Starting Attitude:|^>\((?:[LNC][GNE]|N) [a-z]", body, re.M):
+            return m.group(0)
+        return f"> ##### {title}\n{body}"
+    md = re.sub(r"> ##### (.+?) \(3\.5e\)\n((?:>.*\n?)*)", tag_box, md)
     md = re.sub(r"\n{3,}", "\n\n", md)
     md = re.sub(r"(>\n){2,}", ">\n", md)
     return md.strip() + "\n"

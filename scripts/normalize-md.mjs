@@ -49,7 +49,45 @@ let name = "";
 src = src.replace(/^# (.+)\n+/, (_, h1) => { name = h1.trim(); return ""; });
 
 const entries = MarkdownConverter.getEntries(src);
+
+// MarkdownConverter only finds tables at the top level; inside an inset the rows
+// come back as plain strings. Convert any run of pipe-table strings in nested
+// `entries` with 5etools' own table converter (the renderer handles them fine).
+const isRow = (s) => typeof s === "string" && /^\s*\|.*\|\s*$/.test(s);
+const isRule = (s) => typeof s === "string" && /^[\s|:-]+$/.test(s) && s.includes("---");
+function fixNestedTables (node, nested = false) {
+  if (Array.isArray(node)) {
+    if (nested) {
+      for (let i = 0; i + 1 < node.length; ++i) {
+        if (isRow(node[i]) && isRule(node[i + 1])) {
+          let j = i + 2;
+          while (j < node.length && isRow(node[j])) ++j;
+          node.splice(i, j - i, MarkdownConverter.getConvertedTable(node.slice(i, j)));
+        }
+      }
+    }
+    node.forEach(n => fixNestedTables(n, nested));
+  } else if (node && typeof node === "object") {
+    for (const k of ["entries", "items"]) {
+      if (node[k]) fixNestedTables(node[k], nested || node.type === "inset" || node.type === "insetReadaloud");
+    }
+  }
+}
+fixNestedTables(entries);
 if (values.json) writeFileSync(values.json, JSON.stringify(entries, null, "\t"), "utf8");
+
+// RendererMarkdown ignores the inset prefix when rendering a table, so a table
+// inside a box would print outside it. Render the table on its own, then prefix
+// each of its lines.
+const origRenderTable = RendererMarkdown.prototype._renderTable;
+RendererMarkdown.prototype._renderTable = function (entry, textStack, meta, options) {
+  const pre = options?.prefix;
+  if (pre !== ">" && pre !== ">>") return origRenderTable.call(this, entry, textStack, meta, options);
+  const tmp = [""];
+  origRenderTable.call(this, entry, tmp, meta, { ...options, prefix: undefined });
+  const body = tmp[0].replace(/^\n+|\n+$/g, "");
+  textStack[0] += body.split("\n").map(l => `${pre}${l}`).join("\n") + (options.suffix ?? `\n${pre}\n`);
+};
 
 const md = RendererMarkdown.get().render({ type: "section", name, entries });
 if (values.out) writeFileSync(values.out, md, "utf8");
